@@ -36,6 +36,7 @@ import (
 	"github.com/meshery/meshery/server/models"
 	meshkitutils "github.com/meshery/meshkit/utils"
 	meshkitkube "github.com/meshery/meshkit/utils/kubernetes"
+	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -650,45 +651,49 @@ func (hc *HealthChecker) runOperatorHealthChecks() error {
 		return err
 	}
 
-	operatorCheck := false
-	brokerCheck := false
-	meshsyncCheck := false
-
-	// Traverse the list of pods and check if the operator, broker and meshsync are running
-	// This loop is made because if the clusterIP is not public, then it can't be accessed from outside the cluster
+	const (
+		operatorPod = "meshery-operator"
+		meshSyncPod = "meshery-meshsync"
+		brokerPod   = "meshery-broker"
+	)
+	// A missing key means no pod matched. Keep a component ready if any of its
+	// replicas is ready, regardless of the order in which the pods are listed.
+	podReadiness := make(map[string]bool)
 	for _, pod := range podList.Items {
 		name := utils.GetCleanPodName(pod.GetName())
-
-		if name == "meshery-operator" {
-			operatorCheck = true
+		switch {
+		case isBrokerPodName(name):
+			name = brokerPod
+		case name == operatorPod, name == meshSyncPod:
+		default:
+			continue
 		}
-
-		if isBrokerPodName(name) {
-			brokerCheck = true
-		}
-
-		if name == "meshery-meshsync" {
-			meshsyncCheck = true
+		if !podReadiness[name] {
+			podReadiness[name] = pod.DeletionTimestamp == nil && slices.ContainsFunc(pod.Status.Conditions, func(condition corev1.PodCondition) bool {
+				return condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue
+			})
 		}
 	}
 
-	if !operatorCheck {
-		return errors.New("!! Meshery Operator is not running")
-	} else {
-		utils.Log.Info("✓ Meshery Operator is running")
+	checkPod := func(name, component string) error {
+		ready, found := podReadiness[name]
+		if ready {
+			utils.Log.Infof("✓ %s is running", component)
+			return nil
+		}
+		if found {
+			return fmt.Errorf("!! %s has no ready pods", component)
+		}
+		return fmt.Errorf("!! %s is not running", component)
 	}
 
-	if !meshsyncCheck {
-		utils.Log.Info("!! Meshsync is not running")
-	} else {
-		utils.Log.Info("✓ Meshsync is running")
+	operatorErr := checkPod(operatorPod, "Meshery Operator")
+	if err := checkPod(meshSyncPod, "Meshsync"); err != nil {
+		utils.Log.Info(err.Error())
 	}
-
-	if !brokerCheck {
-		utils.Log.Info("!! Meshery Broker is not running")
-	} else {
-		utils.Log.Info("✓ Meshery Broker is running")
-
+	if err := checkPod(brokerPod, "Meshery Broker"); err != nil {
+		utils.Log.Info(err.Error())
+	} else if operatorErr == nil {
 		// Check if broker CR contains Status.Endpoint object with External and Internal parts
 		const (
 			brokerGroup    = "meshery.io"
@@ -739,7 +744,7 @@ func (hc *HealthChecker) runOperatorHealthChecks() error {
 		}
 	}
 
-	return nil
+	return operatorErr
 }
 
 // runAdapterHealthChecks executes health-checks for Adapters
